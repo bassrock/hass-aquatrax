@@ -1,0 +1,14 @@
+{
+  "domain": "aquatrax",
+  "name": "AquaTrax",
+  "codeowners": ["@bassrock"],
+  "config_flow": true,
+  "dependencies": ["recorder"],
+  "documentation": "https://github.com/bassrock/hass-aquatrax",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/bassrock/hass-aquatrax/issues",
+  "loggers": ["custom_components.aquatrax"],
+  "requirements": [],
+  "version": "0.1.0"
+}

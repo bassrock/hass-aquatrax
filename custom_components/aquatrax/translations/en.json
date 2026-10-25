@@ -1,0 +1,45 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "AquaTrax login",
+        "description": "Use the same email and password as the myaquatrax.com customer portal.",
+        "data": {
+          "utility": "Utility",
+          "username": "Email",
+          "password": "Password"
+        }
+      },
+      "account": {
+        "title": "Choose account",
+        "data": { "account": "Account" }
+      },
+      "meter": {
+        "title": "Choose meter",
+        "data": { "meter": "Meter" }
+      },
+      "reauth_confirm": {
+        "title": "Re-enter AquaTrax password",
+        "data": { "password": "Password" }
+      }
+    },
+    "error": {
+      "invalid_auth": "Invalid email or password.",
+      "cannot_connect": "Could not reach the AquaTrax portal.",
+      "no_accounts": "This login has no utility accounts.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This meter is already configured.",
+      "cannot_connect": "Could not reach the AquaTrax portal.",
+      "no_meter_data": "None of the account's meters returned hourly data.",
+      "reauth_successful": "Re-authentication successful."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "latest_data": { "name": "Latest data" },
+      "last_full_day": { "name": "Last full day usage" }
+    }
+  }
+}
