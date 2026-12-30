@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import json
-import math
-import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+import json
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
 from yarl import URL
 
-from .const import LOGGER, Utility
+from .const import BASE_URL, LOGGER, Utility
 
 _TOKEN_RE = re.compile(
     r'id="loginFormID".*?name="__RequestVerificationToken"[^>]*value="([^"]+)"',
-    re.DOTALL,
+    re.S,
 )
 _DATE_FMT = "%m/%d/%Y"
 
@@ -61,8 +60,8 @@ def parse_hourly(
 ) -> list[HourlyRead]:
     """Convert hourly rows into reads keyed by the UTC start of each hour.
 
-    Gilroy labels the end of each hour. Morgan Hill groups the displayed
-    00:00 through 23:00 labels into the daily total for that same date.
+    Gilroy labels each hour by its END in utility-local time ("1:00 AM" covers
+    00:00-01:00), with UsageDate carrying the calendar date of that label.
     """
     by_start: dict[datetime, float] = {}
     seen: set[datetime] = set()
@@ -70,28 +69,19 @@ def parse_hourly(
         try:
             day = datetime.fromisoformat(str(row["UsageDate"])[:10])
             clock = datetime.strptime(str(row["Hourly"]).strip(), "%I:%M %p")
-            # Even a missing reading can occupy the first fall-back hour.
             label = day.replace(hour=clock.hour, minute=clock.minute)
+            # A missing first reading still occupies its fall-back hour.
             fold = 1 if label in seen else 0
             seen.add(label)
             if isinstance(row["TotalValue"], bool):
                 continue
-            raw = row["TotalValue"]
-            if isinstance(raw, str) and re.fullmatch(
-                r"[0-9]{1,3}(?:,[0-9]{3})+(?:[.][0-9]+)?", raw
-            ):
-                raw = raw.replace(",", "")
-            value = float(raw)
-            if clock.minute or not math.isfinite(value) or value < 0:
-                continue
+            value = float(row["TotalValue"])
         except (KeyError, TypeError, ValueError):
             LOGGER.debug("Skipping invalid hourly reading")
             continue
         instant = label.replace(tzinfo=tz, fold=fold).astimezone(UTC)
-        if instant.astimezone(tz).replace(tzinfo=None) != label:
-            continue  # Nonexistent spring-forward hour.
         start = instant - timedelta(hours=1) if hour_ending else instant
-        by_start[start] = value
+        by_start[start] = by_start.get(start, 0.0) + value
     return [HourlyRead(start, gallons) for start, gallons in sorted(by_start.items())]
 
 
@@ -110,23 +100,19 @@ class AquaTraxClient:
         self._username = username
         self._password = password
         self._logged_in = False
+        self._morgan_hill = utility.slug == "morganhill"
+        self._base_url = "https://www.myaquatrax.com" if self._morgan_hill else BASE_URL
 
-    async def _login_settings(self) -> dict[str, str]:
-        """Use the public fields populated by the portal's utility selector."""
-        data = await self._get_once("/common/GetMasterUtilityList", None)
+    async def _morgan_hill_fields(self) -> dict[str, str]:
+        """Match the sign-in fields populated by the portal's utility selector."""
         try:
+            data = await self._get_once("/common/GetMasterUtilityList", None)
             row = next(
-                item
-                for item in data["Results"]["Table"]
-                if str(item["UtilityId"]) == str(self.utility.utility_id)
+                r for r in data["Results"]["Table"]
+                if str(r["UtilityId"]) == str(self.utility.utility_id)
             )
-            if row["Name"] != self.utility.name or any(
-                str(row[key]) not in ("0", "1")
-                for key in ("ssoenable", "InvoiceCoudstatus")
-            ):
-                raise AquaTraxApiError("Unexpected utility sign-in settings")
             if row["MFAEnabled"] is not False or row["IsRegistration"] is not True:
-                raise AquaTraxAuthError("Utility requires a different sign-in method")
+                raise AquaTraxAuthError("Check the utility sign-in method")
             return {
                 "Mfe": "false",
                 "IsRegistration": "true",
@@ -134,41 +120,14 @@ class AquaTraxClient:
                 "InvoiceCoudstatus": str(row["InvoiceCoudstatus"]),
                 "RememberMe": "false",
             }
-        except (StopIteration, KeyError, TypeError) as err:
-            raise AquaTraxApiError("Missing utility sign-in settings") from err
-
-    async def _check_login_response(self, resp: aiohttp.ClientResponse) -> None:
-        """Recognize dashboard HTML or a local redirect without replaying credentials."""
-        if resp.status == 200:
-            html = (await resp.text()).lower()
-            if 'href="/mvpusage"' in html and 'id="loginformid"' not in html:
-                return
-        location = resp.headers.get("Location")
-        if resp.status in (302, 303) and location:
-            target = resp.url.join(URL(location))
-            path = target.path.lower().rstrip("/")
-            challenges = (
-                "verify",
-                "challenge",
-                "otp",
-                "mfa",
-                "twofactor",
-                "resetpassword",
-            )
-            if (
-                target.origin() == URL(self.utility.base_url)
-                and path != "/account/login"
-                and not any(part in path for part in challenges)
-            ):
-                return
-        raise AquaTraxAuthError("Check sign-in in the AquaTrax portal")
+        except (KeyError, TypeError, StopIteration, _SessionExpired) as err:
+            raise AquaTraxApiError("Missing Morgan Hill login settings") from err
 
     async def async_login(self) -> None:
         """Log in and keep the auth cookies in the session's jar."""
         self._logged_in = False
         self._session.cookie_jar.clear()
-        base = self.utility.base_url
-        login_page = f"{base}/{self.utility.slug}"
+        login_page = f"{self._base_url}/{self.utility.slug}"
         try:
             async with self._session.get(login_page) as resp:
                 resp.raise_for_status()
@@ -187,24 +146,37 @@ class AquaTraxClient:
                 "Password": self._password,
                 "RememberMe": "true",
             }
-            if self.utility.load_login_settings:
-                form.update(await self._login_settings())
+            headers = None
+            if self._morgan_hill:
+                form.update(await self._morgan_hill_fields())
+                headers = {"Origin": self._base_url, "Referer": login_page}
             async with self._session.post(
-                f"{base}/Account/Login",
-                data=form,
-                headers={"Origin": base, "Referer": login_page},
-                allow_redirects=not self.utility.load_login_settings,
+                f"{self._base_url}/Account/Login", data=form, headers=headers,
+                allow_redirects=not self._morgan_hill,
             ) as resp:
                 resp.raise_for_status()
-                if self.utility.load_login_settings:
-                    await self._check_login_response(resp)
+                if self._morgan_hill:
+                    await self._check_morgan_hill_login(resp)
                 elif "/Account/Login" in str(resp.url):
                     raise AquaTraxAuthError("Invalid username or password")
-        except _SessionExpired as err:
-            raise AquaTraxApiError("Utility settings unavailable") from err
         except aiohttp.ClientError as err:
             raise AquaTraxApiError(f"Login request failed: {err}") from err
         self._logged_in = True
+
+    async def _check_morgan_hill_login(self, resp: aiohttp.ClientResponse) -> None:
+        """Check the landing page or local redirect without forwarding credentials."""
+        if resp.status == 200:
+            html = (await resp.text()).lower()
+            if 'href="/mvpusage"' in html and 'id="loginformid"' not in html:
+                return
+        elif resp.status in (302, 303) and resp.headers.get("Location"):
+            target = resp.url.join(URL(resp.headers["Location"]))
+            challenge = r"login|verify|challenge|otp|mfa|twofactor|resetpassword"
+            if target.origin() == URL(self._base_url) and not re.search(
+                challenge, target.path, re.I
+            ):
+                return
+        raise AquaTraxAuthError("Check sign-in in the AquaTrax portal")
 
     async def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
         if not self._logged_in:
@@ -214,22 +186,16 @@ class AquaTraxClient:
         except _SessionExpired:
             LOGGER.debug("AquaTrax session expired, logging in again")
             await self.async_login()
-            try:
-                return await self._get_once(path, params)
-            except _SessionExpired as err:
-                raise AquaTraxAuthError("Portal session was not accepted") from err
+            return await self._get_once(path, params)
 
     async def _get_once(self, path: str, params: dict[str, str] | None) -> Any:
-        referer = (
-            self.utility.slug if path == "/common/GetMasterUtilityList" else "MvpUsage"
-        )
         try:
             async with self._session.get(
-                f"{self.utility.base_url}{path}",
+                f"{self._base_url}{path}",
                 params=params,
                 headers={
                     "X-Requested-With": "XMLHttpRequest",
-                    "Referer": f"{self.utility.base_url}/{referer}",
+                    "Referer": f"{self._base_url}/MvpUsage",
                 },
                 allow_redirects=False,
             ) as resp:
@@ -244,9 +210,8 @@ class AquaTraxClient:
                     raise AquaTraxApiError(f"Unexpected redirect from {path}")
                 resp.raise_for_status()
                 body = await resp.text()
-        except aiohttp.ClientError:
-            # Query strings may contain the account and meter numbers.
-            raise AquaTraxApiError(f"Request to {path} failed") from None
+        except aiohttp.ClientError as err:
+            raise AquaTraxApiError(f"Request to {path} failed: {err}") from err
         try:
             return decode_payload(body)
         except ValueError as err:
@@ -255,24 +220,19 @@ class AquaTraxClient:
     async def async_get_accounts(self) -> list[str]:
         """Return the utility account numbers on this login, primary first."""
         data = await self._get("/MVPDashboard/GetAccountList") or {}
-        rows = sorted(
-            data.get("Table") or [], key=lambda r: -int(r.get("IsPrimary") or 0)
-        )
+        rows = sorted(data.get("Table") or [], key=lambda r: -int(r.get("IsPrimary") or 0))
         return [str(r["AccountNumber"]) for r in rows if r.get("AccountNumber")]
 
     async def async_get_meters(self, account: str) -> list[str]:
         """Return the meter numbers listed for an account."""
-        data = (
-            await self._get(
-                "/MVPUsage/GetMeterDetails",
-                {
-                    "utilityId": str(self.utility.utility_id),
-                    "utilityAccountNumber": account,
-                    "mode": "",
-                },
-            )
-            or {}
-        )
+        data = await self._get(
+            "/MVPUsage/GetMeterDetails",
+            {
+                "utilityId": str(self.utility.utility_id),
+                "utilityAccountNumber": account,
+                "mode": "",
+            },
+        ) or {}
         rows = (data.get("Results") or {}).get("Table") or []
         return [str(r["meternumber"]) for r in rows if r.get("meternumber")]
 
@@ -289,13 +249,10 @@ class AquaTraxClient:
             "MeterNumber": meter,
             "UtilityName": None,
         }
-        data = (
-            await self._get(
-                "/MVPUsage/GetWaterUsage",
-                {"request": json.dumps(request, separators=(",", ":"))},
-            )
-            or {}
-        )
+        data = await self._get(
+            "/MVPUsage/GetWaterUsage",
+            {"request": json.dumps(request, separators=(",", ":"))},
+        ) or {}
         return (data.get("Results") or {}).get("Table") or []
 
     async def async_get_hourly(
@@ -304,5 +261,5 @@ class AquaTraxClient:
         """Return hourly gallons between two local dates, inclusive."""
         rows = await self._usage(account, meter, "H", start, end)
         return parse_hourly(
-            rows, ZoneInfo(self.utility.time_zone), hour_ending=self.utility.hour_ending
+            rows, ZoneInfo(self.utility.time_zone), hour_ending=not self._morgan_hill
         )

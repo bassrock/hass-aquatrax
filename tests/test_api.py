@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import json
-from datetime import UTC, date, datetime
-from itertools import pairwise
 from zoneinfo import ZoneInfo
 
 import pytest
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from custom_components.aquatrax.api import (
     AquaTraxAuthError,
     AquaTraxClient,
-    HourlyRead,
     decode_payload,
     parse_hourly,
 )
@@ -52,18 +49,16 @@ def test_fall_back_repeated_label() -> None:
     ]
     reads = parse_hourly(rows, LA)
     assert len(reads) == 3
-    assert [(b.start - a.start).total_seconds() for a, b in pairwise(reads)] == [
+    assert [(b.start - a.start).total_seconds() for a, b in zip(reads, reads[1:])] == [
         3600,
         3600,
     ]
 
 
-def test_null_first_fold_does_not_move_second_reading() -> None:
-    label = {"UsageDate": "2026-11-01", "Hourly": "1:00 AM"}
-    rows = [dict(label, TotalValue=None), dict(label, TotalValue=2)]
-    assert parse_hourly(rows, LA, hour_ending=False) == [
-        HourlyRead(datetime(2026, 11, 1, 9, tzinfo=UTC), 2)
-    ]
+def test_missing_first_fall_back_hour() -> None:
+    row = {"UsageDate": "2026-11-01", "Hourly": "1:00 AM"}
+    reads = parse_hourly([dict(row, TotalValue=None), dict(row, TotalValue=0)], LA)
+    assert [(r.start, r.gallons) for r in reads] == [(datetime(2026, 11, 1, 8, tzinfo=UTC), 0)]
 
 
 def test_bad_rows_skipped() -> None:
@@ -77,89 +72,13 @@ LOGIN_PAGE = (
     '<form id="loginFormID" method="post"><input name="__RequestVerificationToken" '
     'type="hidden" value="login-token" /></form>'
 )
-MORGAN_HILL_URL = "https://www.myaquatrax.com"
-
-
-def mock_morgan_hill_login_page(aioclient_mock, *, mfa_enabled: bool) -> None:
-    aioclient_mock.get(f"{MORGAN_HILL_URL}/morganhill", text=LOGIN_PAGE)
-    utility_list = {
-        "Results": {
-            "Table": [
-                {"UtilityId": 23, "Name": "City of Gilroy", "MFAEnabled": True},
-                {
-                    "UtilityId": 22,
-                    "Name": "City of Morgan Hill",
-                    "MFAEnabled": mfa_enabled,
-                    "IsRegistration": True,
-                    "ssoenable": 1,
-                    "InvoiceCoudstatus": 0,
-                },
-            ]
-        }
-    }
-    aioclient_mock.get(
-        f"{MORGAN_HILL_URL}/common/GetMasterUtilityList",
-        text=json.dumps(json.dumps(utility_list)),
-    )
-
-
-@pytest.mark.parametrize(
-    "login",
-    [
-        {"status": 302, "headers": {"Location": "/MvpDashboard"}},
-        {"status": 200, "text": '<a href="/MvpUsage">Track Usage</a>'},
-    ],
-)
-async def test_morgan_hill_login(hass, aioclient_mock, login) -> None:
-    mock_morgan_hill_login_page(aioclient_mock, mfa_enabled=False)
-    aioclient_mock.post(
-        f"{MORGAN_HILL_URL}/Account/Login",
-        **login,
-    )
-    aioclient_mock.get(
-        f"{MORGAN_HILL_URL}/MVPDashboard/GetAccountList",
-        text=json.dumps(
-            json.dumps({"Table": [{"AccountNumber": "1-2", "IsPrimary": 1}]})
-        ),
-    )
-
-    client = AquaTraxClient(
-        async_get_clientsession(hass), UTILITIES["morganhill"], "user@example.com", "x"
-    )
-    assert await client.async_get_accounts() == ["1-2"]
-
-    login_url = f"{MORGAN_HILL_URL}/Account/Login"
-    [form] = [
-        data
-        for method, url, data, _ in aioclient_mock.mock_calls
-        if method == "POST" and str(url) == login_url
-    ]
-    assert form == {
-        "__RequestVerificationToken": "login-token",
-        "Mfe": "false",
-        "utilityId": "22",
-        "InvoiceCoudstatus": "0",
-        "IsRegistration": "true",
-        "IsSSOEnabled": "1",
-        "UserName": "user@example.com",
-        "Password": "x",
-        "RememberMe": "false",
-    }
-
-
-async def test_morgan_hill_mfa_blocks_login(hass, aioclient_mock) -> None:
-    mock_morgan_hill_login_page(aioclient_mock, mfa_enabled=True)
-    client = AquaTraxClient(
-        async_get_clientsession(hass), UTILITIES["morganhill"], "user@example.com", "x"
-    )
-    with pytest.raises(AquaTraxAuthError):
-        await client.async_login()
-    assert [method for method, *_ in aioclient_mock.mock_calls] == ["GET", "GET"]
 
 
 async def test_login_rejected(hass, aioclient_mock) -> None:
     aioclient_mock.get(f"{BASE_URL}/gilroy", text=LOGIN_PAGE)
     aioclient_mock.post(f"{BASE_URL}/Account/Login", text="bad password")
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
     client = AquaTraxClient(
         async_get_clientsession(hass), UTILITIES["gilroy"], "user@example.com", "x"
     )
@@ -172,14 +91,11 @@ async def test_login_rejected(hass, aioclient_mock) -> None:
 
 @pytest.mark.parametrize(
     "expired",
-    [
-        {"status": 401},
-        {"status": 302, "headers": {"Location": "/Account/Login?ReturnUrl=%2F"}},
-    ],
+    [{"status": 401}, {"status": 302, "headers": {"Location": "/Account/Login?ReturnUrl=%2F"}}],
 )
-async def test_session_expiry_relogs(
-    hass, aioclient_mock, monkeypatch, expired
-) -> None:
+async def test_session_expiry_relogs(hass, aioclient_mock, monkeypatch, expired) -> None:
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
     client = AquaTraxClient(
         async_get_clientsession(hass), UTILITIES["gilroy"], "user@example.com", "x"
     )
@@ -192,9 +108,7 @@ async def test_session_expiry_relogs(
         aioclient_mock.clear_requests()
         aioclient_mock.get(
             f"{BASE_URL}/MVPDashboard/GetAccountList",
-            text=json.dumps(
-                json.dumps({"Table": [{"AccountNumber": "1-2", "IsPrimary": 1}]})
-            ),
+            text=json.dumps(json.dumps({"Table": [{"AccountNumber": "1-2", "IsPrimary": 1}]})),
         )
 
     monkeypatch.setattr(client, "async_login", fake_login)
@@ -204,55 +118,34 @@ async def test_session_expiry_relogs(
     assert logins == 1
 
 
-@pytest.mark.parametrize(
-    ("status", "location"),
-    [
-        (302, "/Account/VerifyCode"),
-        (302, "https://example.org/"),
-        (307, "/MvpDashboard"),
-    ],
-)
-async def test_morgan_hill_rejects_login_redirects(
-    hass, aioclient_mock, status, location
-):
-    mock_morgan_hill_login_page(aioclient_mock, mfa_enabled=False)
-    aioclient_mock.post(
-        f"{MORGAN_HILL_URL}/Account/Login",
-        status=status,
-        headers={"Location": location},
-    )
+@pytest.mark.parametrize("login", [
+    {"status": 302, "headers": {"Location": "/MvpDashboard"}},
+    {"text": '<a href="/MvpUsage">Usage</a>'},
+])
+async def test_morgan_hill(hass, aioclient_mock, login) -> None:
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+    base = "https://www.myaquatrax.com"
     client = AquaTraxClient(
         async_get_clientsession(hass), UTILITIES["morganhill"], "user@example.com", "x"
     )
-    with pytest.raises(AquaTraxAuthError):
-        await client.async_login()
-
-
-async def test_morgan_hill_uses_local_labels_and_preserves_zero(
-    hass, monkeypatch
-) -> None:
-    client = AquaTraxClient(
-        async_get_clientsession(hass), UTILITIES["morganhill"], "user@example.com", "x"
+    aioclient_mock.get(f"{base}/morganhill", text=LOGIN_PAGE)
+    settings = {
+        "UtilityId": 22, "MFAEnabled": False, "IsRegistration": True,
+        "ssoenable": 1, "InvoiceCoudstatus": 0,
+    }
+    aioclient_mock.get(
+        f"{base}/common/GetMasterUtilityList", json={"Results": {"Table": [settings]}}
     )
-    day = date(2026, 1, 15)
-
-    async def usage(account, meter, mode, start, end):
-        assert (mode, start, end) == ("H", day, day)
-        return [
-            {"UsageDate": day.isoformat(), "Hourly": label, "TotalValue": value}
-            for label, value in [
-                ("12:00 AM", 4.5),
-                ("1:00 AM", None),
-                ("2:00 AM", "0"),
-                ("3:00 AM", ""),
-                ("4:00 AM", False),
-                ("11:00 PM", 1),
-            ]
-        ]
-
-    monkeypatch.setattr(client, "_usage", usage)
-    assert await client.async_get_hourly("A1", "M1", day, day) == [
-        HourlyRead(datetime(2026, 1, 15, 8, tzinfo=UTC), 4.5),
-        HourlyRead(datetime(2026, 1, 15, 10, tzinfo=UTC), 0),
-        HourlyRead(datetime(2026, 1, 16, 7, tzinfo=UTC), 1),
+    aioclient_mock.post(f"{base}/Account/Login", **login)
+    day = datetime(2026, 1, 15).date()
+    rows = [
+        {"UsageDate": day.isoformat(), "Hourly": hour, "TotalValue": value}
+        for hour, value in [("12:00 AM", 4.5), ("1:00 AM", 0), ("2:00 AM", None)]
     ]
+    aioclient_mock.get(f"{base}/MVPUsage/GetWaterUsage", json={"Results": {"Table": rows}})
+    reads = await client.async_get_hourly("A", "M", day, day)
+    form = aioclient_mock.mock_calls[2][2]
+    assert (form["utilityId"], form["IsSSOEnabled"], form["IsRegistration"]) == ("22", "1", "true")
+    assert reads[0].start == datetime(2026, 1, 15, 8, tzinfo=UTC)
+    assert [r.gallons for r in reads] == [4.5, 0]

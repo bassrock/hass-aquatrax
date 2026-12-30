@@ -7,16 +7,15 @@ shows up in the Energy dashboard.
 There is no public AquaTrax API. This integration logs in to the customer portal the same
 way the website does.
 
-## Supported Utilities
+## Supported utilities
 
 | Utility | Portal |
 |---|---|
 | City of Gilroy, CA | `myaquatrax.com/gilroy` |
 | City of Morgan Hill, CA | `www.myaquatrax.com/morganhill` |
 
-For Morgan Hill, choose `morganhill` and use your portal email and password.
-If several accounts appear, match the full account number to the one in the portal.
-The initial import requests up to 32 calendar dates at a time.
+Other cities on the same portal should work once their `utilityId` and portal slug are added
+to `UTILITIES` in `const.py`. Pull requests welcome.
 
 ## Install
 
@@ -26,24 +25,21 @@ The initial import requests up to 32 calendar dates at a time.
    portal email and password. If the account has several meters, only ones that return
    hourly data are offered.
 
-## What You Get
+## What you get
 
-- **External statistic** `aquatrax:<utility>_<meter>_water` in gallons, hourly, with up to
-  three years of available history. Add it in Settings → Dashboards → Energy → Water.
+- **External statistic** `aquatrax:<utility>_<meter>_water` in gallons, hourly, with the full
+  history the portal has. Add it in Settings → Dashboards → Energy → Water.
 - **Latest data** sensor: the end of the newest hour the utility has published. AMI data
   usually lags by half a day or more.
 - **Last full day usage** sensor: gallons for the most recent complete day.
 
-## How It Works
+## How it works
 
-- Each hourly poll checks the last three days for corrections. If the portal omits a
-  reading, the integration retains any stored reading for that hour. Otherwise the
-  hour stays missing. An explicit zero counts as a reading.
-- The last full day sensor requires every hour of a local day, including both repeated
-  hours when daylight saving time ends. Previously imported zeros cannot be
-  distinguished from measured zeros without a fresh reading.
-- Gilroy labels the end of each hour. Morgan Hill uses the displayed hour on its
-  local date so midnight stays with the corresponding daily total.
+- Polls every hour. Each poll rewrites the last 3 days of statistics because utilities often
+  revise recent hours, and continues the running sum from the last stored hour, so there are
+  no gaps or double counts.
+- Gilroy labels each hour by its **end** in utility-local time (the "1:00 AM" reading
+  covers 00:00 to 01:00). Morgan Hill uses the displayed local hour as the start.
 - If the session expires the integration logs in again. If the password stops working,
   Home Assistant asks you to re-authenticate.
 

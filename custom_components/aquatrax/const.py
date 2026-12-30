@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from datetime import timedelta
+import logging
 
 DOMAIN = "aquatrax"
 LOGGER = logging.getLogger(__package__)
@@ -20,25 +20,13 @@ class Utility:
     utility_id: int
     name: str
     time_zone: str
-    base_url: str = BASE_URL
-    load_login_settings: bool = False
-    hour_ending: bool = True
-    max_dates: int = 91
 
 
 # Only utilities on the "MVP" variant of the customer portal are supported.
+# Add more here once their utilityId and portal slug are known.
 UTILITIES: dict[str, Utility] = {
     "gilroy": Utility("gilroy", 23, "City of Gilroy", "America/Los_Angeles"),
-    "morganhill": Utility(
-        "morganhill",
-        22,
-        "City of Morgan Hill",
-        "America/Los_Angeles",
-        base_url="https://www.myaquatrax.com",
-        load_login_settings=True,
-        hour_ending=False,
-        max_dates=32,
-    ),
+    "morganhill": Utility("morganhill", 22, "City of Morgan Hill", "America/Los_Angeles"),
 }
 
 CONF_UTILITY = "utility"
@@ -51,3 +39,5 @@ UPDATE_INTERVAL = timedelta(hours=1)
 OVERWRITE_WINDOW = timedelta(days=3)
 # How far back the first run looks for history.
 BACKFILL_LOOKBACK = timedelta(days=3 * 365)
+BACKFILL_CHUNK = timedelta(days=90)
+
