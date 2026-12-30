@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.data_entry_flow import FlowResultType
@@ -17,7 +19,8 @@ CLIENT = "custom_components.aquatrax.api.AquaTraxClient"
 USER = {"utility": "gilroy", CONF_USERNAME: "user@example.com", CONF_PASSWORD: "pw"}
 
 
-async def test_single_account_meter_with_data(hass) -> None:
+@pytest.mark.parametrize("utility", ["gilroy", "morganhill"])
+async def test_single_account_meter_with_data(hass, utility) -> None:
     async def hourly(account, meter, start, end):
         return [HourlyRead(datetime(2026, 1, 1, tzinfo=UTC), 10)] if meter == "M1" else []
 
@@ -31,11 +34,13 @@ async def test_single_account_meter_with_data(hass) -> None:
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}
         )
-        result = await hass.config_entries.flow.async_configure(result["flow_id"], USER)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {**USER, "utility": utility}
+        )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_ACCOUNT] == "A1"
     assert result["data"][CONF_METER] == "M1"
-    assert result["result"].unique_id == "gilroy_A1_M1"
+    assert result["result"].unique_id == f"{utility}_A1_M1"
 
 
 async def test_invalid_auth(hass) -> None:

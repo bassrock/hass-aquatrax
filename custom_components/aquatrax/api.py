@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 import json
 import re
 from typing import Any
@@ -55,11 +55,7 @@ def decode_payload(body: str) -> Any:
 
 
 def parse_hourly(rows: list[dict[str, Any]], tz: ZoneInfo) -> list[HourlyRead]:
-    """Convert hourly rows into reads keyed by the UTC start of each hour.
-
-    The portal labels each hour by its END in utility-local time ("1:00 AM" covers
-    00:00-01:00), with UsageDate carrying the calendar date of that label.
-    """
+    """Treat each local hour label as the interval start and convert it to UTC."""
     by_start: dict[datetime, float] = {}
     seen: set[datetime] = set()
     for row in rows:
@@ -74,8 +70,7 @@ def parse_hourly(rows: list[dict[str, Any]], tz: ZoneInfo) -> list[HourlyRead]:
         # A repeated label is the second pass through the fall-back hour.
         fold = 1 if label in seen else 0
         seen.add(label)
-        end = label.replace(tzinfo=tz, fold=fold).astimezone(UTC)
-        start = end - timedelta(hours=1)
+        start = label.replace(tzinfo=tz, fold=fold).astimezone(UTC)
         by_start[start] = by_start.get(start, 0.0) + value
     return [HourlyRead(start, gallons) for start, gallons in sorted(by_start.items())]
 

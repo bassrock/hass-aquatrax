@@ -26,6 +26,7 @@ class Utility:
 # Add more here once their utilityId and portal slug are known.
 UTILITIES: dict[str, Utility] = {
     "gilroy": Utility("gilroy", 23, "City of Gilroy", "America/Los_Angeles"),
+    "morganhill": Utility("morganhill", 22, "City of Morgan Hill", "America/Los_Angeles"),
 }
 
 CONF_UTILITY = "utility"

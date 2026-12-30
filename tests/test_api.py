@@ -27,17 +27,16 @@ def test_decode_double_wrapped() -> None:
     assert decode_payload('""') is None
 
 
-def test_hour_labels_are_hour_ending() -> None:
+def test_hour_labels_are_hour_starts() -> None:
     rows = [
         {"UsageDate": "2026-10-23T00:00:00", "Hourly": "12:00 AM", "TotalValue": 10.0},
         {"UsageDate": "2026-10-23T00:00:00", "Hourly": " 1:00 AM", "TotalValue": 20.0},
         {"UsageDate": "2026-10-23T00:00:00", "Hourly": " 3:00 PM", "TotalValue": 0.0},
     ]
     reads = parse_hourly(rows, LA)
-    # 12:00 AM on the 23rd ends at local midnight, so it is 23:00-24:00 on the 22nd.
-    assert reads[0].start == datetime(2026, 10, 22, 23, tzinfo=LA).astimezone(UTC)
-    assert reads[1].start == datetime(2026, 10, 23, 0, tzinfo=LA).astimezone(UTC)
-    assert reads[2].start == datetime(2026, 10, 23, 14, tzinfo=LA).astimezone(UTC)
+    assert reads[0].start == datetime(2026, 10, 23, 0, tzinfo=LA).astimezone(UTC)
+    assert reads[1].start == datetime(2026, 10, 23, 1, tzinfo=LA).astimezone(UTC)
+    assert reads[2].start == datetime(2026, 10, 23, 15, tzinfo=LA).astimezone(UTC)
     assert [r.gallons for r in reads] == [10.0, 20.0, 0.0]
 
 
