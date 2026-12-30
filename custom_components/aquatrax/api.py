@@ -101,7 +101,6 @@ class AquaTraxClient:
         self._password = password
         self._logged_in = False
         self._morgan_hill = utility.slug == "morganhill"
-        self._base_url = "https://www.myaquatrax.com" if self._morgan_hill else BASE_URL
 
     async def _morgan_hill_fields(self) -> dict[str, str]:
         """Match the sign-in fields populated by the portal's utility selector."""
@@ -127,7 +126,7 @@ class AquaTraxClient:
         """Log in and keep the auth cookies in the session's jar."""
         self._logged_in = False
         self._session.cookie_jar.clear()
-        login_page = f"{self._base_url}/{self.utility.slug}"
+        login_page = f"{BASE_URL}/{self.utility.slug}"
         try:
             async with self._session.get(login_page) as resp:
                 resp.raise_for_status()
@@ -149,9 +148,9 @@ class AquaTraxClient:
             headers = None
             if self._morgan_hill:
                 form.update(await self._morgan_hill_fields())
-                headers = {"Origin": self._base_url, "Referer": login_page}
+                headers = {"Origin": BASE_URL, "Referer": login_page}
             async with self._session.post(
-                f"{self._base_url}/Account/Login", data=form, headers=headers,
+                f"{BASE_URL}/Account/Login", data=form, headers=headers,
                 allow_redirects=not self._morgan_hill,
             ) as resp:
                 resp.raise_for_status()
@@ -172,7 +171,7 @@ class AquaTraxClient:
         elif resp.status in (302, 303) and resp.headers.get("Location"):
             target = resp.url.join(URL(resp.headers["Location"]))
             challenge = r"login|verify|challenge|otp|mfa|twofactor|resetpassword"
-            if target.origin() == URL(self._base_url) and not re.search(
+            if target.origin() == URL(BASE_URL) and not re.search(
                 challenge, target.path, re.I
             ):
                 return
@@ -191,11 +190,11 @@ class AquaTraxClient:
     async def _get_once(self, path: str, params: dict[str, str] | None) -> Any:
         try:
             async with self._session.get(
-                f"{self._base_url}{path}",
+                f"{BASE_URL}{path}",
                 params=params,
                 headers={
                     "X-Requested-With": "XMLHttpRequest",
-                    "Referer": f"{self._base_url}/MvpUsage",
+                    "Referer": f"{BASE_URL}/MvpUsage",
                 },
                 allow_redirects=False,
             ) as resp:

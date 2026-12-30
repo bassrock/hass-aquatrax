@@ -125,25 +125,24 @@ async def test_session_expiry_relogs(hass, aioclient_mock, monkeypatch, expired)
 async def test_morgan_hill(hass, aioclient_mock, login) -> None:
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-    base = "https://www.myaquatrax.com"
     client = AquaTraxClient(
         async_get_clientsession(hass), UTILITIES["morganhill"], "user@example.com", "x"
     )
-    aioclient_mock.get(f"{base}/morganhill", text=LOGIN_PAGE)
+    aioclient_mock.get(f"{BASE_URL}/morganhill", text=LOGIN_PAGE)
     settings = {
         "UtilityId": 22, "MFAEnabled": False, "IsRegistration": True,
         "ssoenable": 1, "InvoiceCoudstatus": 0,
     }
     aioclient_mock.get(
-        f"{base}/common/GetMasterUtilityList", json={"Results": {"Table": [settings]}}
+        f"{BASE_URL}/common/GetMasterUtilityList", json={"Results": {"Table": [settings]}}
     )
-    aioclient_mock.post(f"{base}/Account/Login", **login)
+    aioclient_mock.post(f"{BASE_URL}/Account/Login", **login)
     day = datetime(2026, 1, 15).date()
     rows = [
         {"UsageDate": day.isoformat(), "Hourly": hour, "TotalValue": value}
         for hour, value in [("12:00 AM", 4.5), ("1:00 AM", 0), ("2:00 AM", None)]
     ]
-    aioclient_mock.get(f"{base}/MVPUsage/GetWaterUsage", json={"Results": {"Table": rows}})
+    aioclient_mock.get(f"{BASE_URL}/MVPUsage/GetWaterUsage", json={"Results": {"Table": rows}})
     reads = await client.async_get_hourly("A", "M", day, day)
     form = aioclient_mock.mock_calls[2][2]
     assert (form["utilityId"], form["IsSSOEnabled"], form["IsRegistration"]) == ("22", "1", "true")

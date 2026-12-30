@@ -12,7 +12,7 @@ way the website does.
 | Utility | Portal |
 |---|---|
 | City of Gilroy, CA | `myaquatrax.com/gilroy` |
-| City of Morgan Hill, CA | `www.myaquatrax.com/morganhill` |
+| City of Morgan Hill, CA | `myaquatrax.com/morganhill` |
 
 Other cities on the same portal should work once their `utilityId` and portal slug are added
 to `UTILITIES` in `const.py`. Pull requests welcome.
