@@ -1,2 +1,5 @@
 homeassistant==2026.10.4
 pytest-homeassistant-custom-component
+
+# Match the Bluetooth fixture used by Home Assistant 2026.10.4.
+habluetooth==7.1.2

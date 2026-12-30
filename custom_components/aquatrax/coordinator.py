@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
 import re
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from homeassistant.components.recorder import get_instance
@@ -15,7 +15,6 @@ from homeassistant.components.recorder.models import (
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
-    statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
@@ -27,7 +26,6 @@ from homeassistant.util.unit_conversion import VolumeConverter
 
 from .api import AquaTraxApiError, AquaTraxAuthError, AquaTraxClient, HourlyRead
 from .const import (
-    BACKFILL_CHUNK,
     BACKFILL_LOOKBACK,
     CONF_ACCOUNT,
     CONF_METER,
@@ -90,69 +88,66 @@ class AquaTraxCoordinator(DataUpdateCoordinator[AquaTraxData]):
     async def _fetch(self, start: date, end: date) -> list[HourlyRead]:
         reads: list[HourlyRead] = []
         chunk_start = start
+        # Both endpoints are inclusive.
+        span = timedelta(days=self.client.utility.max_dates - 1)
         while chunk_start <= end:
-            chunk_end = min(end, chunk_start + BACKFILL_CHUNK)
+            chunk_end = min(end, chunk_start + span)
             reads.extend(
                 await self.client.async_get_hourly(
                     self.account, self.meter, chunk_start, chunk_end
                 )
             )
             chunk_start = chunk_end + timedelta(days=1)
-        # Chunks share boundary days, so de-duplicate by hour.
         return sorted({r.start: r for r in reads}.values(), key=lambda r: r.start)
-
-    async def _anchor(self, window_start: datetime) -> tuple[datetime, float] | None:
-        """Return (hour, sum) of the last stored row before window_start."""
-        stats = await get_instance(self.hass).async_add_executor_job(
-            statistics_during_period,
-            self.hass,
-            window_start - timedelta(days=365),
-            window_start,
-            {self.statistic_id},
-            "hour",
-            None,
-            {"sum"},
-        )
-        rows = stats.get(self.statistic_id) or []
-        if not rows:
-            return None
-        last = rows[-1]
-        return dt_util.utc_from_timestamp(last["start"]), float(last.get("sum") or 0.0)
 
     async def _async_update_data(self) -> AquaTraxData:
         now = dt_util.utcnow()
         today = now.astimezone(self.tz).date()
-        last = await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics, self.hass, 1, self.statistic_id, True, {"sum"}
+        # Include the preceding cumulative sum and keep native gallons.
+        limit = OVERWRITE_WINDOW // HOUR + 2
+        stats = await get_instance(self.hass).async_add_executor_job(
+            get_last_statistics,
+            self.hass,
+            limit,
+            self.statistic_id,
+            False,
+            {"state", "sum"},
         )
+        stored = sorted(stats.get(self.statistic_id, []), key=lambda row: row["start"])
+        anchor_sum = 0.0
+        by_hour: dict[datetime, HourlyRead] = {}
+        if stored:
+            last_start = dt_util.utc_from_timestamp(stored[-1]["start"])
+            window_start = min(
+                now.replace(minute=0, second=0, microsecond=0) - OVERWRITE_WINDOW,
+                last_start + HOUR,
+            )
+            if len(stored) == limit and stored[0]["start"] >= window_start.timestamp():
+                raise UpdateFailed("Missing cumulative sum before the update window")
+            fetch_from = window_start.astimezone(self.tz).date() - timedelta(days=1)
+            for row in stored:
+                start = dt_util.utc_from_timestamp(row["start"])
+                if start < window_start:
+                    anchor_sum = float(row["sum"])
+                elif start + HOUR <= now and row.get("state") is not None:
+                    by_hour[start] = HourlyRead(start, float(row["state"]))
+        else:
+            LOGGER.info("No AquaTrax statistics yet, backfilling history")
+            fetch_from = today - BACKFILL_LOOKBACK
+            window_start = datetime.min.replace(tzinfo=UTC)
+
         try:
-            if not last:
-                LOGGER.info("No AquaTrax statistics yet, backfilling history")
-                reads = await self._fetch(today - BACKFILL_LOOKBACK, today)
-                window_start = reads[0].start if reads else None
-                anchor_sum = 0.0
-            else:
-                last_start = dt_util.utc_from_timestamp(last[self.statistic_id][0]["start"])
-                window_start = min(
-                    now.replace(minute=0, second=0, microsecond=0) - OVERWRITE_WINDOW,
-                    last_start + HOUR,
-                )
-                fetch_from = (window_start.astimezone(self.tz) - timedelta(days=1)).date()
-                reads = await self._fetch(fetch_from, today)
-                anchor = await self._anchor(window_start)
-                if anchor is None:
-                    # Nothing stored before the window: treat as a fresh history.
-                    window_start = reads[0].start if reads else None
-                    anchor_sum = 0.0
-                else:
-                    window_start = anchor[0] + HOUR
-                    anchor_sum = anchor[1]
+            fetched = await self._fetch(fetch_from, today)
         except AquaTraxAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except AquaTraxApiError as err:
             raise UpdateFailed(str(err)) from err
 
-        rows = build_rows(reads, window_start, anchor_sum) if window_start else []
+        # A partial response can revise some hours and omit others. Preserve
+        # omitted observations and recompute later sums from the same anchor.
+        by_hour.update((r.start, r) for r in fetched if r.start + HOUR <= now)
+        reads = sorted(by_hour.values(), key=lambda r: r.start)
+        rows = build_rows(reads, window_start, anchor_sum)
         if rows:
             async_add_external_statistics(self.hass, self.metadata, rows)
         return self._summarize(reads, len(rows))
@@ -161,17 +156,16 @@ class AquaTraxCoordinator(DataUpdateCoordinator[AquaTraxData]):
         if not reads:
             return AquaTraxData(None, None, None, imported)
         latest_end = reads[-1].start + HOUR
-        # The newest local day whose final hour has been published.
-        last_day = (latest_end.astimezone(self.tz) - HOUR).date()
-        if latest_end.astimezone(self.tz).hour != 0:
-            last_day -= timedelta(days=1)
-        day_total = sum(
-            r.gallons for r in reads if r.start.astimezone(self.tz).date() == last_day
-        )
-        has_day = any(r.start.astimezone(self.tz).date() == last_day for r in reads)
-        return AquaTraxData(
-            latest_end,
-            last_day if has_day else None,
-            day_total if has_day else None,
-            imported,
-        )
+        days: dict[date, dict[datetime, float]] = {}
+        for read in reads:
+            day = read.start.astimezone(self.tz).date()
+            days.setdefault(day, {})[read.start] = read.gallons
+
+        for day, hours in reversed(days.items()):
+            # Count elapsed hours between local midnights, including DST changes.
+            midnight = datetime.combine(day, time.min, self.tz)
+            following = midnight + timedelta(days=1)
+            duration = following.astimezone(UTC) - midnight.astimezone(UTC)
+            if len(hours) == duration // HOUR:
+                return AquaTraxData(latest_end, day, sum(hours.values()), imported)
+        return AquaTraxData(latest_end, None, None, imported)
