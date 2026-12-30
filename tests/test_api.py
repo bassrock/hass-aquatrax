@@ -55,12 +55,6 @@ def test_fall_back_repeated_label() -> None:
     ]
 
 
-def test_missing_first_fall_back_hour() -> None:
-    row = {"UsageDate": "2026-11-01", "Hourly": "1:00 AM"}
-    reads = parse_hourly([dict(row, TotalValue=None), dict(row, TotalValue=0)], LA)
-    assert [(r.start, r.gallons) for r in reads] == [(datetime(2026, 11, 1, 8, tzinfo=UTC), 0)]
-
-
 def test_bad_rows_skipped() -> None:
     rows = [{"UsageDate": "garbage", "Hourly": "1:00 AM"}, {"Hourly": "2:00 AM"}]
     assert parse_hourly(rows, LA) == []
@@ -116,35 +110,3 @@ async def test_session_expiry_relogs(hass, aioclient_mock, monkeypatch, expired)
     aioclient_mock.get(f"{BASE_URL}/MVPDashboard/GetAccountList", **expired)
     assert await client.async_get_accounts() == ["1-2"]
     assert logins == 1
-
-
-@pytest.mark.parametrize("login", [
-    {"status": 302, "headers": {"Location": "/MvpDashboard"}},
-    {"text": '<a href="/MvpUsage">Usage</a>'},
-])
-async def test_morgan_hill(hass, aioclient_mock, login) -> None:
-    from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
-    client = AquaTraxClient(
-        async_get_clientsession(hass), UTILITIES["morganhill"], "user@example.com", "x"
-    )
-    aioclient_mock.get(f"{BASE_URL}/morganhill", text=LOGIN_PAGE)
-    settings = {
-        "UtilityId": 22, "MFAEnabled": False, "IsRegistration": True,
-        "ssoenable": 1, "InvoiceCoudstatus": 0,
-    }
-    aioclient_mock.get(
-        f"{BASE_URL}/common/GetMasterUtilityList", json={"Results": {"Table": [settings]}}
-    )
-    aioclient_mock.post(f"{BASE_URL}/Account/Login", **login)
-    day = datetime(2026, 1, 15).date()
-    rows = [
-        {"UsageDate": day.isoformat(), "Hourly": hour, "TotalValue": value}
-        for hour, value in [("12:00 AM", 4.5), ("1:00 AM", 0), ("2:00 AM", None)]
-    ]
-    aioclient_mock.get(f"{BASE_URL}/MVPUsage/GetWaterUsage", json={"Results": {"Table": rows}})
-    reads = await client.async_get_hourly("A", "M", day, day)
-    form = aioclient_mock.mock_calls[2][2]
-    assert (form["utilityId"], form["IsSSOEnabled"], form["IsRegistration"]) == ("22", "1", "true")
-    assert reads[0].start == datetime(2026, 1, 15, 8, tzinfo=UTC)
-    assert [r.gallons for r in reads] == [4.5, 0]

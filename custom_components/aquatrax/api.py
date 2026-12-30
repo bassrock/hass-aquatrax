@@ -10,7 +10,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
-from yarl import URL
 
 from .const import BASE_URL, LOGGER, Utility
 
@@ -55,12 +54,10 @@ def decode_payload(body: str) -> Any:
     return value
 
 
-def parse_hourly(
-    rows: list[dict[str, Any]], tz: ZoneInfo, *, hour_ending: bool = True
-) -> list[HourlyRead]:
+def parse_hourly(rows: list[dict[str, Any]], tz: ZoneInfo) -> list[HourlyRead]:
     """Convert hourly rows into reads keyed by the UTC start of each hour.
 
-    Gilroy labels each hour by its END in utility-local time ("1:00 AM" covers
+    The portal labels each hour by its END in utility-local time ("1:00 AM" covers
     00:00-01:00), with UsageDate carrying the calendar date of that label.
     """
     by_start: dict[datetime, float] = {}
@@ -69,18 +66,16 @@ def parse_hourly(
         try:
             day = datetime.fromisoformat(str(row["UsageDate"])[:10])
             clock = datetime.strptime(str(row["Hourly"]).strip(), "%I:%M %p")
-            label = day.replace(hour=clock.hour, minute=clock.minute)
-            # A missing first reading still occupies its fall-back hour.
-            fold = 1 if label in seen else 0
-            seen.add(label)
-            if isinstance(row["TotalValue"], bool):
-                continue
-            value = float(row["TotalValue"])
-        except (KeyError, TypeError, ValueError):
-            LOGGER.debug("Skipping invalid hourly reading")
+            value = float(row.get("TotalValue") or 0.0)
+        except (KeyError, TypeError, ValueError) as err:
+            LOGGER.debug("Skipping unparseable hourly row %s: %s", row, err)
             continue
-        instant = label.replace(tzinfo=tz, fold=fold).astimezone(UTC)
-        start = instant - timedelta(hours=1) if hour_ending else instant
+        label = day.replace(hour=clock.hour, minute=clock.minute)
+        # A repeated label is the second pass through the fall-back hour.
+        fold = 1 if label in seen else 0
+        seen.add(label)
+        end = label.replace(tzinfo=tz, fold=fold).astimezone(UTC)
+        start = end - timedelta(hours=1)
         by_start[start] = by_start.get(start, 0.0) + value
     return [HourlyRead(start, gallons) for start, gallons in sorted(by_start.items())]
 
@@ -100,35 +95,12 @@ class AquaTraxClient:
         self._username = username
         self._password = password
         self._logged_in = False
-        self._morgan_hill = utility.slug == "morganhill"
-
-    async def _morgan_hill_fields(self) -> dict[str, str]:
-        """Match the sign-in fields populated by the portal's utility selector."""
-        try:
-            data = await self._get_once("/common/GetMasterUtilityList", None)
-            row = next(
-                r for r in data["Results"]["Table"]
-                if str(r["UtilityId"]) == str(self.utility.utility_id)
-            )
-            if row["MFAEnabled"] is not False or row["IsRegistration"] is not True:
-                raise AquaTraxAuthError("Check the utility sign-in method")
-            return {
-                "Mfe": "false",
-                "IsRegistration": "true",
-                "IsSSOEnabled": str(row["ssoenable"]),
-                "InvoiceCoudstatus": str(row["InvoiceCoudstatus"]),
-                "RememberMe": "false",
-            }
-        except (KeyError, TypeError, StopIteration, _SessionExpired) as err:
-            raise AquaTraxApiError("Missing Morgan Hill login settings") from err
 
     async def async_login(self) -> None:
         """Log in and keep the auth cookies in the session's jar."""
-        self._logged_in = False
         self._session.cookie_jar.clear()
-        login_page = f"{BASE_URL}/{self.utility.slug}"
         try:
-            async with self._session.get(login_page) as resp:
+            async with self._session.get(f"{BASE_URL}/{self.utility.slug}") as resp:
                 resp.raise_for_status()
                 html = await resp.text()
             match = _TOKEN_RE.search(html)
@@ -145,37 +117,16 @@ class AquaTraxClient:
                 "Password": self._password,
                 "RememberMe": "true",
             }
-            headers = None
-            if self._morgan_hill:
-                form.update(await self._morgan_hill_fields())
-                headers = {"Origin": BASE_URL, "Referer": login_page}
             async with self._session.post(
-                f"{BASE_URL}/Account/Login", data=form, headers=headers,
-                allow_redirects=not self._morgan_hill,
+                f"{BASE_URL}/Account/Login", data=form
             ) as resp:
                 resp.raise_for_status()
-                if self._morgan_hill:
-                    await self._check_morgan_hill_login(resp)
-                elif "/Account/Login" in str(resp.url):
-                    raise AquaTraxAuthError("Invalid username or password")
+                landed = str(resp.url)
         except aiohttp.ClientError as err:
             raise AquaTraxApiError(f"Login request failed: {err}") from err
+        if "/Account/Login" in landed:
+            raise AquaTraxAuthError("Invalid username or password")
         self._logged_in = True
-
-    async def _check_morgan_hill_login(self, resp: aiohttp.ClientResponse) -> None:
-        """Check the landing page or local redirect without forwarding credentials."""
-        if resp.status == 200:
-            html = (await resp.text()).lower()
-            if 'href="/mvpusage"' in html and 'id="loginformid"' not in html:
-                return
-        elif resp.status in (302, 303) and resp.headers.get("Location"):
-            target = resp.url.join(URL(resp.headers["Location"]))
-            challenge = r"login|verify|challenge|otp|mfa|twofactor|resetpassword"
-            if target.origin() == URL(BASE_URL) and not re.search(
-                challenge, target.path, re.I
-            ):
-                return
-        raise AquaTraxAuthError("Check sign-in in the AquaTrax portal")
 
     async def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
         if not self._logged_in:
@@ -259,6 +210,4 @@ class AquaTraxClient:
     ) -> list[HourlyRead]:
         """Return hourly gallons between two local dates, inclusive."""
         rows = await self._usage(account, meter, "H", start, end)
-        return parse_hourly(
-            rows, ZoneInfo(self.utility.time_zone), hour_ending=not self._morgan_hill
-        )
+        return parse_hourly(rows, ZoneInfo(self.utility.time_zone))

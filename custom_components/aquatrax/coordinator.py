@@ -89,11 +89,9 @@ class AquaTraxCoordinator(DataUpdateCoordinator[AquaTraxData]):
 
     async def _fetch(self, start: date, end: date) -> list[HourlyRead]:
         reads: list[HourlyRead] = []
-        # Morgan Hill accepts at most 32 calendar dates, including both endpoints.
-        chunk = timedelta(days=31) if self.client.utility.slug == "morganhill" else BACKFILL_CHUNK
         chunk_start = start
         while chunk_start <= end:
-            chunk_end = min(end, chunk_start + chunk)
+            chunk_end = min(end, chunk_start + BACKFILL_CHUNK)
             reads.extend(
                 await self.client.async_get_hourly(
                     self.account, self.meter, chunk_start, chunk_end

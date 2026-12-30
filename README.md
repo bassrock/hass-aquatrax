@@ -38,8 +38,8 @@ to `UTILITIES` in `const.py`. Pull requests welcome.
 - Polls every hour. Each poll rewrites the last 3 days of statistics because utilities often
   revise recent hours, and continues the running sum from the last stored hour, so there are
   no gaps or double counts.
-- Gilroy labels each hour by its **end** in utility-local time (the "1:00 AM" reading
-  covers 00:00 to 01:00). Morgan Hill uses the displayed local hour as the start.
+- The portal labels each hour by its **end** in utility-local time (the "1:00 AM" reading
+  covers 00:00 to 01:00). Statistics are stored by the hour's start.
 - If the session expires the integration logs in again. If the password stops working,
   Home Assistant asks you to re-authenticate.
 
